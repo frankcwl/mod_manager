@@ -14,8 +14,10 @@ from modmanager.installer import (
     disabled_mod_dir,
     state_path,
 )
+from modmanager.gamebanana import GameBananaGame
 from modmanager.interactive import run_interactive
 from tests.helpers import make_fixture, make_rune_factory_fixture
+from tests.test_gamebanana import FakeGameBananaClient
 from tests.test_nexus import FakeNexusClient
 
 
@@ -94,6 +96,10 @@ class InteractiveTests(unittest.TestCase):
             self.assertIn("Test Mod", output)
             self.assertIn("mods/Test.pak", output)
             self.assertIn("Game/Content/Paks/~mods", output)
+            self.assertIn(
+                "https://www.nexusmods.com/runefactoryguardiansofazuma/mods/63",
+                output,
+            )
 
     def test_installed_mod_can_be_disabled_and_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -358,6 +364,66 @@ class InteractiveTests(unittest.TestCase):
             self.assertTrue(manifest.files["mods/A/Shared.pak"].enabled)
             self.assertFalse(manifest.files["mods/B/Shared.pak"].enabled)
 
+    def test_browse_gamebanana_mods_with_injected_client(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = make_fixture(Path(temp_dir))
+            fake = FakeGameBananaClient()
+            code, output, _ = self.run_session(
+                root,
+                ["1", "g", "1", "", "q", "q", "q"],
+                gamebanana_client=fake,
+            )
+
+        self.assertEqual(code, 0)
+        self.assertIn("GameBanana: GUILTY GEAR -STRIVE-", output)
+        self.assertIn("GB Test Mod", output)
+        self.assertIn("GameBanana Mod 详情", output)
+        self.assertEqual(fake.search_calls[0]["game_id"], 11534)
+
+    def test_install_gamebanana_mod_into_rune_factory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            root = make_rune_factory_fixture(temp)
+            data = temp / "data"
+            import io as _io
+            import zipfile
+
+            payload = _io.BytesIO()
+            with zipfile.ZipFile(payload, "w") as archive:
+                archive.writestr("mods/GBTest.pak", b"gb-pak")
+            fake = FakeGameBananaClient(
+                game=GameBananaGame(246, "Rune Factory: Guardians of Azuma"),
+                download_bytes=payload.getvalue(),
+            )
+            with patch.dict(os.environ, {"MODMANAGER_DATA_DIR": str(data)}):
+                code, output, _ = self.run_session(
+                    root,
+                    ["1", "g", "1", "d", "", "q", "q", "q", "q"],
+                    gamebanana_client=fake,
+                )
+                manifest = InstallManifest.load(state_path(2864560))
+
+            target = (
+                root
+                / "steamapps"
+                / "common"
+                / "Rune Factory Guardians of Azuma"
+                / "Game"
+                / "Content"
+                / "Paks"
+                / "~mods"
+                / "mods"
+                / "GBTest.pak"
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("已安装 1 个文件", output)
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_bytes(), b"gb-pak")
+            record = manifest.files["mods/GBTest.pak"]
+            self.assertEqual(record.mod_id, "777")
+            self.assertEqual(record.mod_name, "GB Test Mod")
+            self.assertTrue(record.enabled)
+
     def test_lists_games_and_opens_detail(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = make_fixture(Path(temp_dir))
@@ -368,7 +434,7 @@ class InteractiveTests(unittest.TestCase):
         self.assertIn("游戏详情: Team Fortress 2", output)
         self.assertIn("APP ID      : 440", output)
         self.assertIn(str(root / "steamapps" / "common" / "Team Fortress 2"), output)
-        self.assertIn("命令: n 浏览 Nexus Mods 模组", output)
+        self.assertIn("命令: n 浏览 Nexus Mods | g 浏览 GameBanana", output)
         self.assertIn("再见。", output)
         self.assertEqual(prompts.prompts[0], "modmanager> ")
 
@@ -392,6 +458,71 @@ class InteractiveTests(unittest.TestCase):
         )
         self.assertEqual(fake_nexus.search_calls[0]["domain"], "teamfortress2")
         self.assertEqual(fake_nexus.search_calls[0]["page"], 1)
+
+    def test_nexus_list_marks_installed_mods(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            root = make_fixture(temp)
+            data = temp / "data"
+            archive = data / "downloads" / "teamfortress2" / "1234" / "Test.zip"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"archive")
+            manifest = InstallManifest(
+                appid=440,
+                game_name="Team Fortress 2",
+                game_domain="teamfortress2",
+                install_root=str(temp / "install"),
+            )
+            manifest.files["mods/Test.pak"] = InstalledFile(
+                relative_path="mods/Test.pak",
+                mod_id="1234",
+                mod_name="Test Mod",
+                file_id="1",
+                file_name="Test.zip",
+                archive=str(archive),
+                installed_at="2026-01-01T00:00:00+00:00",
+            )
+            with patch.dict(os.environ, {"MODMANAGER_DATA_DIR": str(data)}):
+                manifest.save(state_path(440))
+                code, output, _ = self.run_session(
+                    root,
+                    ["1", "n", "1", "", "q", "q", "q"],
+                    nexus_client=FakeNexusClient(),
+                )
+
+        self.assertEqual(code, 0)
+        self.assertIn("已安装", output)
+        self.assertTrue(
+            any("1234" in line and "是" in line for line in output.splitlines())
+        )
+        self.assertIn("安装状态    : 已安装", output)
+        self.assertIn("下载缓存    : 1 个文件", output)
+
+    def test_nexus_list_ignores_cache_without_installed_record(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            root = make_fixture(temp)
+            data = temp / "data"
+            archive = data / "downloads" / "teamfortress2" / "1234" / "Test.zip"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"archive")
+            with patch.dict(os.environ, {"MODMANAGER_DATA_DIR": str(data)}):
+                code, output, _ = self.run_session(
+                    root,
+                    ["1", "n", "1", "", "q", "q", "q"],
+                    nexus_client=FakeNexusClient(),
+                )
+
+        self.assertEqual(code, 0)
+        self.assertFalse(
+            any("1234" in line and "是" in line for line in output.splitlines())
+        )
+        self.assertIn("安装状态    : 未安装", output)
+        self.assertIn("下载缓存    : 1 个文件", output)
 
     def test_missing_nexus_api_key_is_explained(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -589,7 +720,7 @@ class DownloadInstallInteractiveTests(unittest.TestCase):
                 fake_nexus = FakeInstallNexusClient()
                 code, output, _ = InteractiveTests().run_session(
                     root,
-                    ["1", "n", "1", "d", "1", "", "q", "q", "q", "q"],
+                    ["1", "n", "1", "d", "", "q", "q", "q", "q"],
                     nexus_client=fake_nexus,
                 )
 
@@ -606,6 +737,8 @@ class DownloadInstallInteractiveTests(unittest.TestCase):
             manifest = data / "installed" / "2864560.json"
 
             self.assertEqual(code, 0)
+            self.assertIn("仅有一个可下载文件，自动选择: TestMod.zip", output)
+            self.assertNotIn("文件序号（留空取消）", output)
             self.assertIn("使用管理器目录中的已下载文件", output)
             self.assertIn("已安装 2 个文件", output)
             self.assertTrue((target / "mods/Test.pak").is_file())
@@ -661,7 +794,7 @@ class DownloadInstallInteractiveTests(unittest.TestCase):
                     thread.start()
                     code, output, _ = InteractiveTests().run_session(
                         root,
-                        ["1", "n", "1", "d", "1", "", "q", "q", "q", "q"],
+                        ["1", "n", "1", "d", "", "q", "q", "q", "q"],
                         nexus_client=FakeInstallNexusClient(premium=True),
                     )
                     thread.join()
@@ -704,12 +837,17 @@ class DownloadInstallInteractiveTests(unittest.TestCase):
                 ):
                     code, output, _ = InteractiveTests().run_session(
                         root,
-                        ["1", "n", "1", "d", "1", "", "q", "q", "q", "q"],
+                        ["1", "n", "1", "d", "", "q", "q", "q", "q"],
                         nexus_client=FakeInstallNexusClient(premium=True),
                     )
 
             self.assertEqual(code, 0)
             self.assertIn("Nexus 的下载链接接口通常只对 Premium 用户开放。", output)
+            self.assertIn(
+                "https://www.nexusmods.com/runefactoryguardiansofazuma"
+                "/mods/63?tab=files&file_id=207",
+                output,
+            )
             self.assertIn("程序会监听目录", output)
             self.assertIn("等待下载超时。", output)
             self.assertFalse(destination.exists())

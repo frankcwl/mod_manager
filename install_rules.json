@@ -1,0 +1,16 @@
+{
+  "rules": [
+    {
+      "appid": 2864560,
+      "game_domain": "runefactoryguardiansofazuma",
+      "relative_target": "Game/Content/Paks/~mods",
+      "display_name": "Rune Factory: Guardians of Azuma"
+    },
+    {
+      "appid": 1384160,
+      "game_domain": "guiltygearstrive",
+      "relative_target": "RED/Content/Paks/~mods",
+      "display_name": "GUILTY GEAR -STRIVE-"
+    }
+  ]
+}

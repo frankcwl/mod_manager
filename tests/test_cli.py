@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -70,6 +71,39 @@ class CLITests(unittest.TestCase):
         self.assertEqual(payload["steam_root"], str(root))
         self.assertEqual(len(payload["libraries"]), 1)
         self.assertEqual(payload["libraries"][0]["manifest_count"], 3)
+
+    def test_rules_command_json(self) -> None:
+        code, stdout, stderr = run_cli("rules", "--json")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertTrue(payload["path"].endswith("install_rules.json"))
+        by_appid = {rule["appid"]: rule for rule in payload["rules"]}
+        self.assertEqual(
+            by_appid[2864560]["relative_target"],
+            "Game/Content/Paks/~mods",
+        )
+        self.assertEqual(
+            by_appid[1384160]["relative_target"],
+            "RED/Content/Paks/~mods",
+        )
+
+    def test_rules_command_reports_invalid_config(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "rules.json"
+            path.write_text("{", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"MODMANAGER_RULES": str(path)},
+                clear=False,
+            ):
+                code, stdout, stderr = run_cli("rules", "--json")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("error:", stderr)
+        self.assertIn("JSON", stderr)
 
     def test_missing_steam_root_is_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

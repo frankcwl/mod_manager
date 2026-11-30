@@ -21,16 +21,20 @@ from modmanager.installer import (
     disable_file,
     disable_mod,
     disabled_mod_dir,
+    downloaded_archive_count,
     enable_file,
     enable_mod,
     ensure_archive,
     extract_archive,
     install_archive,
     install_rule_for,
+    installed_mod_ids,
+    downloads_dir,
     state_path,
     uninstall_mod,
     wait_for_download,
 )
+from modmanager.gamebanana import GameBananaFile, GameBananaMod
 from modmanager.nexus import NexusDownloadLink, NexusFile, NexusMod
 from modmanager.steam import SteamApp
 from tests.helpers import make_rune_factory_fixture
@@ -313,12 +317,13 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual((target_root / "mods/A/Shared.pak").read_bytes(), b"old")
             self.assertFalse((target_root / "mods/B/Shared.pak").exists())
 
-    def test_same_mod_can_install_duplicate_filenames(self) -> None:
+    def test_same_mod_duplicate_names_install_second_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp = Path(temp_dir)
             root = make_rune_factory_fixture(temp)
             app = make_app(root)
             app.install_path.mkdir(parents=True, exist_ok=True)  # type: ignore[union-attr]
+            target_root = app.install_path / "Game/Content/Paks/~mods"  # type: ignore[operator]
             archive = temp / "Variants.zip"
             write_zip(
                 archive,
@@ -338,16 +343,19 @@ class InstallerTests(unittest.TestCase):
                     make_file(),
                 )
                 manifest = InstallManifest.load(state_path(app.appid))
+                backup_root = disabled_mod_dir(app.appid, "63")
 
-            self.assertEqual(
-                result.installed,
-                ("mods/A/Shared.pak", "mods/B/Shared.pak"),
-            )
+            self.assertEqual(result.installed, ("mods/A/Shared.pak",))
+            self.assertEqual(result.disabled, ("mods/B/Shared.pak",))
             self.assertEqual(result.conflicts, ())
-            self.assertEqual(manifest.mod_conflict_count("63"), 2)
+            self.assertEqual(manifest.mod_conflict_count("63"), 0)
+            self.assertEqual(manifest.conflict_paths(), set())
+            self.assertTrue(manifest.files["mods/A/Shared.pak"].enabled)
+            self.assertFalse(manifest.files["mods/B/Shared.pak"].enabled)
+            self.assertFalse((target_root / "mods/B/Shared.pak").exists())
             self.assertEqual(
-                manifest.conflict_paths(),
-                {"mods/A/Shared.pak", "mods/B/Shared.pak"},
+                (backup_root / "mods/B/Shared.pak").read_bytes(),
+                b"b",
             )
 
     def test_enable_file_and_mod_detect_same_filename_across_mods(self) -> None:
@@ -760,15 +768,118 @@ Block = 0
                 os.environ, {"MODMANAGER_DATA_DIR": str(temp / "data")}
             ):
                 manifest.save(state_path(2864560))
+                cache = downloads_dir("runefactoryguardiansofazuma", "63")
+                cache.mkdir(parents=True)
+                (cache / "First.zip").write_bytes(b"archive")
                 result = uninstall_mod(2864560, "63")
                 reloaded = InstallManifest.load(state_path(2864560))
 
             self.assertEqual(result.removed, ("mods/First.pak",))
             self.assertEqual(result.missing, ())
+            self.assertEqual(result.archives_removed, ("First.zip",))
+            self.assertFalse(cache.exists())
             self.assertFalse(first.exists())
             self.assertTrue(second.exists())
             self.assertNotIn("mods/First.pak", reloaded.files)
             self.assertIn("mods/Second.pak", reloaded.files)
+
+    def test_installed_mod_ids_lists_only_recorded_mods(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            manifest = InstallManifest(
+                appid=2864560,
+                game_name="Rune Factory: Guardians of Azuma",
+                game_domain="runefactoryguardiansofazuma",
+                install_root=str(temp / "install"),
+            )
+            manifest.files["mods/First.pak"] = InstalledFile(
+                relative_path="mods/First.pak",
+                mod_id="63",
+                mod_name="First Mod",
+                file_id="207",
+                file_name="First.zip",
+                archive=str(temp / "First.zip"),
+                installed_at="2026-01-01T00:00:00+00:00",
+            )
+            manifest.files["mods/Second.pak"] = InstalledFile(
+                relative_path="mods/Second.pak",
+                mod_id="64",
+                mod_name="Second Mod",
+                file_id="208",
+                file_name="Second.zip",
+                archive=str(temp / "Second.zip"),
+                installed_at="2026-01-01T00:00:00+00:00",
+            )
+            with patch.dict(
+                os.environ, {"MODMANAGER_DATA_DIR": str(temp / "data")}
+            ):
+                manifest.save(state_path(2864560))
+                self.assertEqual(installed_mod_ids(2864560), {"63", "64"})
+                uninstall_mod(2864560, "63")
+                self.assertEqual(installed_mod_ids(2864560), {"64"})
+
+    def test_uninstall_removes_gamebanana_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            root = make_rune_factory_fixture(temp)
+            data = temp / "data"
+            mod = GameBananaMod(
+                mod_id="777",
+                name="GB Test Mod",
+                profile_url="https://gamebanana.com/mods/777",
+                submitter="Author",
+                category="Skins",
+                version="1.0",
+                likes=1,
+                views=2,
+                added_at=0,
+                updated_at=0,
+                has_files=True,
+            )
+            file = GameBananaFile(
+                file_id="888",
+                file_name="GB.zip",
+                size_bytes=4,
+                download_url="https://gamebanana.com/dl/888",
+                md5="",
+                download_count=1,
+                uploaded_at=0,
+            )
+            with patch.dict(os.environ, {"MODMANAGER_DATA_DIR": str(data)}):
+                archive = archive_path("gamebanana-11534", "777", "GB.zip")
+                archive.parent.mkdir(parents=True)
+                with zipfile.ZipFile(archive, "w") as zipped:
+                    zipped.writestr("mods/GB.pak", b"gb")
+                app = make_app(root)
+                rule = install_rule_for(app.appid, "runefactoryguardiansofazuma")
+                self.assertIsNotNone(rule)
+                assert rule is not None
+                install_archive(archive, app, rule, mod, file)
+                result = uninstall_mod(2864560, "777")
+                self.assertFalse(archive.exists())
+            self.assertIn("GB.zip", result.archives_removed)
+
+    def test_uninstall_without_records_still_removes_download_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            manifest = InstallManifest(
+                appid=2864560,
+                game_name="Rune Factory: Guardians of Azuma",
+                game_domain="runefactoryguardiansofazuma",
+                install_root=str(temp / "install"),
+            )
+            with patch.dict(
+                os.environ, {"MODMANAGER_DATA_DIR": str(temp / "data")}
+            ):
+                manifest.save(state_path(2864560))
+                cache = downloads_dir("runefactoryguardiansofazuma", "63")
+                cache.mkdir(parents=True)
+                (cache / "Old.zip").write_bytes(b"archive")
+                result = uninstall_mod(2864560, "63")
+
+            self.assertEqual(result.removed, ())
+            self.assertEqual(result.archives_removed, ("Old.zip",))
+            self.assertFalse(cache.exists())
 
     def test_ensure_archive_reuses_manager_owned_download(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

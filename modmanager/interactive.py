@@ -5,20 +5,33 @@ from __future__ import annotations
 import sys
 import textwrap
 from collections.abc import Callable, Iterable, Sequence
+from datetime import datetime, timezone
 
 from . import __version__
+from .gamebanana import (
+    GameBananaClient,
+    GameBananaError,
+    GameBananaFile,
+    GameBananaGame,
+    GameBananaMod,
+    GameBananaSearchPage,
+    ensure_gamebanana_archive,
+)
 from .installer import (
     InstallError,
     InstallManifest,
     InstalledFile,
     archive_path,
     disable_file,
+    downloaded_archive_count,
     disable_mod,
     enable_file,
     enable_mod,
     ensure_archive,
     install_archive,
     install_rule_for,
+    install_rule_for_appid,
+    installed_mod_ids,
     manual_download_dir,
     state_path,
     uninstall_mod,
@@ -37,6 +50,7 @@ from .nexus import (
     match_game,
     nexus_config_path,
 )
+from .rules import InstallRuleError
 from .steam import (
     SteamApp,
     SteamInstallation,
@@ -76,6 +90,15 @@ def _short_date(value: str) -> str:
     return value[:10] if value else "—"
 
 
+def _short_timestamp(value: int) -> str:
+    if not value:
+        return "—"
+    try:
+        return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return "—"
+
+
 class InteractiveSession:
     def __init__(
         self,
@@ -88,6 +111,7 @@ class InteractiveSession:
         tty: bool | None = None,
         nexus_client: NexusClient | None = None,
         nexus_api_key: str | None = None,
+        gamebanana_client: GameBananaClient | None = None,
     ) -> None:
         self._steam_root = steam_root
         self._extra_libraries = tuple(extra_libraries)
@@ -100,6 +124,8 @@ class InteractiveSession:
         self._nexus_api_key = nexus_api_key
         self._nexus_games: tuple[NexusGame, ...] | None = None
         self._nexus_matches: dict[int, NexusGame] = {}
+        self._gamebanana_client = gamebanana_client
+        self._gamebanana_matches: dict[int, GameBananaGame] = {}
 
     # ---- input / terminal helpers -------------------------------------
 
@@ -313,7 +339,8 @@ class InteractiveSession:
             print(f"安装目录    : {app.install_path or '—'}")
             print()
             print(
-                "命令: n 浏览 Nexus Mods 模组 | m 管理已安装 Mod | 回车/q 返回游戏列表"
+                "命令: n 浏览 Nexus Mods | g 浏览 GameBanana | "
+                "m 管理已安装 Mod | 回车/q 返回游戏列表"
             )
             raw = self._ask("游戏详情> ").strip()
             if not raw:
@@ -323,6 +350,9 @@ class InteractiveSession:
                 return
             if command in {"n", "nexus", "mod", "模组"}:
                 self._show_nexus_mods(app)
+                continue
+            if command in {"g", "gamebanana", "banana"}:
+                self._show_gamebanana_mods(app)
                 continue
             if command in {"m", "manage", "installed", "已安装", "管理"}:
                 self._show_installed_mods(app)
@@ -506,6 +536,11 @@ class InteractiveSession:
                 )
                 if result.missing:
                     print(f"记录中有 {len(result.missing)} 个文件已不存在。")
+                if result.archives_removed:
+                    print(
+                        "清理下载缓存 "
+                        f"{len(result.archives_removed)} 个文件。"
+                    )
                 self._pause()
                 continue
 
@@ -546,6 +581,14 @@ class InteractiveSession:
             print("-" * 68)
             print(f"游戏      : {app.name}")
             print(f"MOD ID    : {mod_id}")
+            if manifest.game_domain:
+                print(
+                    "Nexus 链接: "
+                    f"https://www.nexusmods.com/{manifest.game_domain}"
+                    f"/mods/{mod_id}"
+                )
+            else:
+                print("Nexus 链接: —")
             print(f"状态      : {manifest.mod_state_label(mod_id)}")
             print(f"安装目录  : {manifest.install_root or '—'}")
             print(
@@ -650,6 +693,11 @@ class InteractiveSession:
                 print(f"已删除 {len(result.removed)} 个文件。")
                 if result.missing:
                     print(f"记录中有 {len(result.missing)} 个文件已不存在。")
+                if result.archives_removed:
+                    print(
+                        "清理下载缓存 "
+                        f"{len(result.archives_removed)} 个文件。"
+                    )
                 self._pause()
                 return
             self._invalid(f"未知命令: {raw}")
@@ -769,13 +817,13 @@ class InteractiveSession:
                 continue
             if command in {"s", "search", "搜索"}:
                 entered = self._ask(
-                    "搜索关键词（留空清除，至少 2 个字符）: "
+                    "搜索关键词（留空清除，至少 3 个字符）: "
                 ).strip()
                 if not entered:
                     query = ""
                     page = 1
-                elif len(entered) < 2:
-                    self._invalid("搜索关键词至少需要 2 个字符。")
+                elif len(entered) < 3:
+                    self._invalid("GameBanana 搜索关键词至少需要 3 个字符。")
                 elif len(entered) > 100:
                     self._invalid("搜索关键词不能超过 100 个字符。")
                 else:
@@ -830,9 +878,11 @@ class InteractiveSession:
         print()
 
         if result.mods:
+            installed_ids = installed_mod_ids(app.appid)
             headers = [
                 "#",
                 "MOD ID",
+                "已安装",
                 "模组名称",
                 "作者",
                 "下载",
@@ -844,6 +894,7 @@ class InteractiveSession:
                 [
                     str(index),
                     mod.mod_id,
+                    "是" if mod.mod_id in installed_ids else "—",
                     mod.name,
                     mod.author or "—",
                     f"{mod.downloads:,}",
@@ -857,8 +908,8 @@ class InteractiveSession:
                 render_table(
                     headers,
                     rows,
-                    right_aligned={0, 1, 4, 5, 6, 7},
-                    max_widths={2: 40, 3: 18, 6: 9, 7: 10},
+                    right_aligned={0, 1, 2, 5, 6, 7, 8},
+                    max_widths={3: 40, 4: 18, 7: 9, 8: 10},
                 )
             )
         else:
@@ -898,6 +949,10 @@ class InteractiveSession:
                 print(f"  {line}")
             print()
             print(f"页面        : {mod.page_url}")
+            downloaded = downloaded_archive_count(mod.game_domain, mod.mod_id)
+            installed = mod.mod_id in installed_mod_ids(app.appid)
+            print(f"安装状态    : {'已安装' if installed else '未安装'}")
+            print(f"下载缓存    : {downloaded} 个文件")
             print()
             print("命令: d 下载并安装 | h 帮助 | q/回车 返回")
 
@@ -965,20 +1020,32 @@ class InteractiveSession:
             self._pause()
             return
 
-        self._render_nexus_files(mod, files)
-        raw = self._ask("文件序号（留空取消）: ").strip()
-        if not raw:
-            return
-        if not raw.isdigit():
-            self._invalid(f"无效的文件序号: {raw}")
-            return
-        index = int(raw)
-        if not 1 <= index <= len(files):
-            self._invalid(f"文件序号超出范围: {raw}")
-            return
-        nexus_file = files[index - 1]
+        if len(files) == 1:
+            nexus_file = files[0]
+            print(f"仅有一个可下载文件，自动选择: {nexus_file.file_name}")
+        else:
+            self._render_nexus_files(mod, files)
+            raw = self._ask("文件序号（留空取消）: ").strip()
+            if not raw:
+                return
+            if not raw.isdigit():
+                self._invalid(f"无效的文件序号: {raw}")
+                return
+            index = int(raw)
+            if not 1 <= index <= len(files):
+                self._invalid(f"文件序号超出范围: {raw}")
+                return
+            nexus_file = files[index - 1]
+        print(f"文件页面: {mod.files_url(nexus_file.file_id)}")
 
-        rule = install_rule_for(app.appid, mod.game_domain)
+        try:
+            rule = install_rule_for(app.appid, mod.game_domain)
+        except InstallRuleError as exc:
+            self._clear()
+            self._header()
+            print(f"安装规则配置错误: {exc}")
+            self._pause()
+            return
         destination = archive_path(
             mod.game_domain,
             mod.mod_id,
@@ -993,8 +1060,8 @@ class InteractiveSession:
             print(f"无法通过 Nexus API 下载: {exc}")
             print()
             print("Nexus 的下载链接接口通常只对 Premium 用户开放。")
-            print("请在浏览器打开该模组页面，点击 Manual Download：")
-            print(f"  {mod.page_url}")
+            print("请在浏览器打开该文件的下载页，点击 Manual Download：")
+            print(f"  {mod.files_url(nexus_file.file_id)}")
             print()
             print(f"程序会监听目录: {manual_download_dir()}")
             print(f"等待文件: {nexus_file.file_name}")
@@ -1056,11 +1123,16 @@ class InteractiveSession:
             print(f"已覆盖 {len(result.overwritten)} 个同来源文件：")
             for item in result.overwritten:
                 print(f"  ~ {item}")
+        if result.disabled:
+            print(f"因同名默认禁用 {len(result.disabled)} 个文件：")
+            for item in result.disabled:
+                print(f"  - {item}")
+            print("  可在游戏详情中按需逐个启用。")
         if result.conflicts:
             print(f"跳过 {len(result.conflicts)} 个文件名冲突：")
             for item in result.conflicts:
                 print(f"  ! {item}")
-        if not result.installed and not result.overwritten:
+        if not result.installed and not result.overwritten and not result.disabled:
             print("没有文件被安装。")
         print()
         print("每个文件都已记录在管理器安装清单中，并标注来源模组。")
@@ -1090,6 +1162,390 @@ class InteractiveSession:
         print("  q       返回游戏详情（回车同样返回）")
         self._pause("按回车继续...")
 
+    # ---- GameBanana ----------------------------------------------------
+
+    def _gamebanana_game_for(self, app: SteamApp) -> GameBananaGame | None:
+        cached = self._gamebanana_matches.get(app.appid)
+        if cached is not None:
+            return cached
+        client = self._gamebanana_client
+        if client is None:
+            client = GameBananaClient()
+            self._gamebanana_client = client
+        try:
+            game = client.find_game(app.name)
+        except GameBananaError as exc:
+            self._clear()
+            self._header()
+            print(f"GameBanana 游戏匹配失败: {exc}")
+            self._pause()
+            return None
+        if game is None:
+            self._clear()
+            self._header()
+            print(f"GameBanana 中未找到与 “{app.name}” 匹配的游戏。")
+            raw = self._ask(
+                "可手动输入 GameBanana 游戏 ID（如 11534，留空取消）: "
+            ).strip()
+            if not raw:
+                return None
+            if not raw.isdigit():
+                self._invalid(f"无效的游戏 ID: {raw}")
+                return None
+            game = GameBananaGame(game_id=int(raw), name=app.name)
+        self._gamebanana_matches[app.appid] = game
+        return game
+
+    def _show_gamebanana_mods(self, app: SteamApp) -> None:
+        game = self._gamebanana_game_for(app)
+        if game is None:
+            return
+        client = self._gamebanana_client
+        if client is None:
+            return
+
+        page = 1
+        query = ""
+        while True:
+            try:
+                result = client.search_mods(
+                    game.game_id,
+                    query=query or None,
+                    page=page,
+                )
+            except GameBananaError as exc:
+                self._clear()
+                self._header()
+                print(f"GameBanana 请求失败: {exc}")
+                self._pause()
+                return
+
+            self._render_gamebanana_mods(app, game, result, query)
+            raw = self._ask("gamebanana> ").strip()
+            if not raw:
+                return
+            command = raw.casefold()
+            if command in {"q", "b", "back", "返回", "退出"}:
+                return
+            if command in {"h", "help", "?", "帮助"}:
+                self._show_gamebanana_help()
+                continue
+            if command in {"s", "search", "搜索"}:
+                entered = self._ask(
+                    "搜索关键词（留空清除，至少 3 个字符）: "
+                ).strip()
+                if not entered:
+                    query = ""
+                    page = 1
+                elif len(entered) < 3:
+                    self._invalid("GameBanana 搜索关键词至少需要 3 个字符。")
+                elif len(entered) > 100:
+                    self._invalid("搜索关键词不能超过 100 个字符。")
+                else:
+                    query = entered
+                    page = 1
+                continue
+            if command in {"c", "clear", "清除"}:
+                query = ""
+                page = 1
+                continue
+            if command in {"n", "next", "下一页"}:
+                if page < result.total_pages:
+                    page += 1
+                else:
+                    self._invalid("已经是最后一页。")
+                continue
+            if command in {"p", "prev", "上一页"}:
+                if page > 1:
+                    page -= 1
+                else:
+                    self._invalid("已经是第一页。")
+                continue
+            if raw.isdigit():
+                index = int(raw)
+                if 1 <= index <= len(result.mods):
+                    self._show_gamebanana_mod(app, game, result.mods[index - 1])
+                else:
+                    self._invalid(f"序号超出范围: {raw}")
+                continue
+            self._invalid(f"未知命令: {raw}")
+
+    def _render_gamebanana_mods(
+        self,
+        app: SteamApp,
+        game: GameBananaGame,
+        result: GameBananaSearchPage,
+        query: str,
+    ) -> None:
+        self._clear()
+        self._header()
+        print(f"GameBanana: {game.name}")
+        print(f"Steam 游戏: {app.name}")
+        print(f"游戏 ID    : {game.game_id}")
+        print(f"游戏页面  : {game.mods_url}")
+        line = (
+            f"第 {result.page}/{result.total_pages} 页"
+            f" | 共 {result.total_count} 条提交"
+            " | 仅显示 Mod"
+        )
+        if query:
+            line += f" | 搜索: {query}"
+        print(line)
+        print()
+
+        if result.mods:
+            installed_ids = installed_mod_ids(app.appid)
+            headers = [
+                "#",
+                "MOD ID",
+                "已安装",
+                "模组名称",
+                "作者",
+                "分类",
+                "点赞",
+                "浏览",
+                "更新",
+            ]
+            rows = [
+                [
+                    str(index),
+                    mod.mod_id,
+                    "是" if mod.mod_id in installed_ids else "—",
+                    mod.name,
+                    mod.submitter or "—",
+                    mod.category or "—",
+                    f"{mod.likes:,}",
+                    f"{mod.views:,}",
+                    _short_timestamp(mod.updated_at),
+                ]
+                for index, mod in enumerate(result.mods, start=1)
+            ]
+            print(
+                render_table(
+                    headers,
+                    rows,
+                    right_aligned={0, 1, 2, 6, 7, 8},
+                    max_widths={3: 38, 4: 18, 5: 16, 8: 10},
+                )
+            )
+        else:
+            print("本页没有 Mod 提交。")
+            if query:
+                print("提示: 按 c 清除搜索，或换一个关键词。")
+
+        print()
+        print(
+            "命令: <序号> 详情 | s 搜索 | c 清除搜索 | n 下一页 | "
+            "p 上一页 | h 帮助 | q/回车 返回"
+        )
+
+    def _show_gamebanana_mod(
+        self,
+        app: SteamApp,
+        game: GameBananaGame,
+        mod: GameBananaMod,
+    ) -> None:
+        while True:
+            self._clear()
+            self._header()
+            print(f"GameBanana Mod 详情: {mod.name}")
+            print("-" * 68)
+            print(f"MOD ID      : {mod.mod_id}")
+            print(f"游戏        : {game.name} ({game.game_id})")
+            print(f"作者        : {mod.submitter or '—'}")
+            print(f"版本        : {mod.version or '—'}")
+            print(f"分类        : {mod.category or '—'}")
+            print(f"点赞        : {mod.likes:,}")
+            print(f"浏览        : {mod.views:,}")
+            print(f"创建        : {_short_timestamp(mod.added_at)}")
+            print(f"更新        : {_short_timestamp(mod.updated_at)}")
+            print(f"有文件      : {'是' if mod.has_files else '否'}")
+            print()
+            print(f"页面        : {mod.page_url}")
+            installed = mod.mod_id in installed_mod_ids(app.appid)
+            print(f"安装状态    : {'已安装' if installed else '未安装'}")
+            print()
+            print("命令: d 下载并安装 | h 帮助 | q/回车 返回")
+
+            raw = self._ask("mod> ").strip()
+            if not raw:
+                return
+            command = raw.casefold()
+            if command in {"q", "b", "back", "返回", "退出"}:
+                return
+            if command in {"h", "help", "?", "帮助"}:
+                self._show_gamebanana_mod_help()
+                continue
+            if command in {"d", "download", "下载", "安装"}:
+                self._download_and_install_gamebanana_mod(app, game, mod)
+                continue
+            self._invalid(f"未知命令: {raw}")
+
+    def _render_gamebanana_files(
+        self,
+        mod: GameBananaMod,
+        files: Sequence[GameBananaFile],
+    ) -> None:
+        self._clear()
+        self._header()
+        print(f"GameBanana Mod 文件: {mod.name}")
+        print(f"MOD ID: {mod.mod_id}")
+        print("-" * 68)
+        headers = ["#", "FILE ID", "文件名", "大小", "下载", "上传"]
+        rows = [
+            [
+                str(index),
+                item.file_id,
+                item.file_name,
+                human_size(item.size_bytes) if item.size_bytes else "—",
+                f"{item.download_count:,}",
+                _short_timestamp(item.uploaded_at),
+            ]
+            for index, item in enumerate(files, start=1)
+        ]
+        print(
+            render_table(
+                headers,
+                rows,
+                right_aligned={0, 1, 3, 4, 5},
+                max_widths={2: 42, 5: 10},
+            )
+        )
+        print()
+        print("下载文件统一保存到管理器目录，不会直接写入游戏目录。")
+
+    def _download_and_install_gamebanana_mod(
+        self,
+        app: SteamApp,
+        game: GameBananaGame,
+        mod: GameBananaMod,
+    ) -> None:
+        client = self._gamebanana_client
+        if client is None:
+            return
+        try:
+            files = client.files(mod.mod_id)
+        except GameBananaError as exc:
+            self._clear()
+            self._header()
+            print(f"获取文件列表失败: {exc}")
+            self._pause()
+            return
+        if not files:
+            self._clear()
+            self._header()
+            print("该模组没有可下载文件。")
+            self._pause()
+            return
+
+        if len(files) == 1:
+            gb_file = files[0]
+            print(f"仅有一个可下载文件，自动选择: {gb_file.file_name}")
+        else:
+            self._render_gamebanana_files(mod, files)
+            raw = self._ask("文件序号（留空取消）: ").strip()
+            if not raw:
+                return
+            if not raw.isdigit():
+                self._invalid(f"无效的文件序号: {raw}")
+                return
+            index = int(raw)
+            if not 1 <= index <= len(files):
+                self._invalid(f"文件序号超出范围: {raw}")
+                return
+            gb_file = files[index - 1]
+        print(f"页面: {mod.page_url}")
+
+        try:
+            rule = install_rule_for_appid(app.appid)
+        except InstallRuleError as exc:
+            self._clear()
+            self._header()
+            print(f"安装规则配置错误: {exc}")
+            self._pause()
+            return
+
+        try:
+            archive, existed = ensure_gamebanana_archive(
+                client,
+                game.game_id,
+                mod,
+                gb_file,
+            )
+        except GameBananaError as exc:
+            self._clear()
+            self._header()
+            print(f"下载失败: {exc}")
+            self._pause()
+            return
+
+        if existed:
+            print(f"使用管理器目录中的已下载文件: {archive}")
+        else:
+            print(f"文件已下载到管理器目录: {archive}")
+
+        if rule is None:
+            print("当前游戏尚未配置自动安装规则，文件不会复制到游戏目录。")
+            self._pause()
+            return
+
+        try:
+            result = install_archive(archive, app, rule, mod, gb_file)
+        except InstallError as exc:
+            print(f"安装失败: {exc}")
+            self._pause()
+            return
+
+        print(f"安装目录: {result.install_root}")
+        print(f"来源模组: {mod.name}（MOD ID {mod.mod_id}）")
+        print(f"来源文件: {gb_file.file_name}（FILE ID {gb_file.file_id}）")
+        if result.installed:
+            print(f"已安装 {len(result.installed)} 个文件：")
+            for item in result.installed:
+                print(f"  + {item}")
+        if result.overwritten:
+            print(f"已覆盖 {len(result.overwritten)} 个同来源文件：")
+            for item in result.overwritten:
+                print(f"  ~ {item}")
+        if result.disabled:
+            print(f"因同名默认禁用 {len(result.disabled)} 个文件：")
+            for item in result.disabled:
+                print(f"  - {item}")
+            print("  可在游戏详情中按需逐个启用。")
+        if result.conflicts:
+            print(f"跳过 {len(result.conflicts)} 个文件名冲突：")
+            for item in result.conflicts:
+                print(f"  ! {item}")
+        if not result.installed and not result.overwritten and not result.disabled:
+            print("没有文件被安装。")
+        print()
+        print("每个文件都已记录在管理器安装清单中，并标注来源模组。")
+        self._pause()
+
+    def _show_gamebanana_mod_help(self) -> None:
+        self._clear()
+        self._header()
+        print("GameBanana Mod 详情命令")
+        print("-" * 68)
+        print("  d       下载文件并尝试安装到游戏目录")
+        print("  h       显示本帮助")
+        print("  q       返回模组列表（回车同样返回）")
+        self._pause("按回车继续...")
+
+    def _show_gamebanana_help(self) -> None:
+        self._clear()
+        self._header()
+        print("GameBanana 命令")
+        print("-" * 68)
+        print("  <序号>  查看该模组的详细信息")
+        print("  s       按名称搜索当前游戏的 Mod（至少 3 个字符）")
+        print("  c       清除搜索关键词，回到默认排序")
+        print("  n       下一页")
+        print("  p       上一页")
+        print("  h       显示本帮助")
+        print("  q       返回游戏详情（回车同样返回）")
+        self._pause("按回车继续...")
+
     def _show_help(self) -> None:
         self._clear()
         self._header()
@@ -1104,7 +1560,10 @@ class InteractiveSession:
         print("  h       显示本帮助")
         print("  q       退出")
         print()
-        print("在游戏详情中按 n 可浏览 Nexus Mods 模组，按 m 可管理已安装 Mod。")
+        print(
+            "在游戏详情中按 n 浏览 Nexus Mods，按 g 浏览 GameBanana，"
+            "按 m 管理已安装 Mod。"
+        )
         self._pause()
 
     # ---- actions -------------------------------------------------------
@@ -1159,6 +1618,7 @@ def run_interactive(
     tty: bool | None = None,
     nexus_client: NexusClient | None = None,
     nexus_api_key: str | None = None,
+    gamebanana_client: GameBananaClient | None = None,
 ) -> int:
     session = InteractiveSession(
         steam_root=steam_root,
@@ -1169,5 +1629,6 @@ def run_interactive(
         tty=tty,
         nexus_client=nexus_client,
         nexus_api_key=nexus_api_key,
+        gamebanana_client=gamebanana_client,
     )
     return session.run()

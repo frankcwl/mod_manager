@@ -82,6 +82,13 @@ class NexusMod:
             f"/mods/{self.mod_id}"
         )
 
+    def files_url(self, file_id: str | None = None) -> str:
+        """Return the mod files tab URL, optionally focused on one file."""
+        url = f"{self.page_url}?tab=files"
+        if file_id:
+            url = f"{url}&file_id={file_id}"
+        return url
+
 
 @dataclass(frozen=True)
 class NexusFile:

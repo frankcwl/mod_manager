@@ -12,13 +12,15 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from typing import Protocol
 from uuid import uuid4
 
 from .nexus import NexusClient, NexusFile, NexusMod
+from .rules import InstallRule, install_rule_for, install_rule_for_appid
 from .steam import SteamApp
 
 DATA_DIR_ENV = "MODMANAGER_DATA_DIR"
@@ -31,31 +33,14 @@ class InstallError(RuntimeError):
     """Raised when an archive cannot be extracted or installed."""
 
 
-@dataclass(frozen=True)
-class InstallRule:
-    appid: int
-    game_domain: str
-    relative_target: str
-    display_name: str
+class ModSource(Protocol):
+    mod_id: str
+    name: str
 
 
-# Game-specific installation rules. Add new games here as their layouts are
-# discovered; everything else can still be downloaded into the manager store.
-INSTALL_RULES: dict[int, InstallRule] = {
-    2864560: InstallRule(
-        appid=2864560,
-        game_domain="runefactoryguardiansofazuma",
-        relative_target="Game/Content/Paks/~mods",
-        display_name="Rune Factory: Guardians of Azuma",
-    ),
-}
-
-
-def install_rule_for(appid: int, game_domain: str) -> InstallRule | None:
-    rule = INSTALL_RULES.get(appid)
-    if rule is None or rule.game_domain != game_domain:
-        return None
-    return rule
+class FileSource(Protocol):
+    file_id: str
+    file_name: str
 
 
 def manager_data_dir() -> Path:
@@ -86,6 +71,21 @@ def archive_path(
     file_name: str,
 ) -> Path:
     return downloads_dir(game_domain, mod_id) / _safe_filename(file_name)
+
+
+def downloaded_archive_count(game_domain: str, mod_id: str) -> int:
+    """Return the number of completed archives stored for one Nexus mod."""
+    directory = downloads_dir(game_domain, mod_id)
+    try:
+        return sum(
+            1
+            for path in directory.iterdir()
+            if path.is_file()
+            and path.suffix != ".part"
+            and path.stat().st_size > 0
+        )
+    except OSError:
+        return 0
 
 
 def state_path(appid: int) -> Path:
@@ -283,18 +283,33 @@ class InstallManifest:
         os.replace(temporary, path)
 
 
+def installed_mod_ids(appid: int) -> set[str]:
+    """Return the Nexus mod IDs currently recorded as installed for a game."""
+    try:
+        manifest = InstallManifest.load(state_path(appid))
+    except InstallError:
+        return set()
+    return {
+        record.mod_id
+        for record in manifest.files.values()
+        if record.mod_id
+    }
+
+
 @dataclass(frozen=True)
 class InstallResult:
     install_root: Path
     installed: tuple[str, ...]
     overwritten: tuple[str, ...]
     conflicts: tuple[str, ...]
+    disabled: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class UninstallResult:
     removed: tuple[str, ...]
     missing: tuple[str, ...]
+    archives_removed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -506,15 +521,16 @@ def install_archive(
     archive: str | Path,
     app: SteamApp,
     rule: InstallRule,
-    mod: NexusMod,
-    nexus_file: NexusFile,
+    mod: ModSource,
+    nexus_file: FileSource,
 ) -> InstallResult:
     """Install every file in an archive into the game's mod directory.
 
     Each extracted file gets its own manifest entry with the source mod and
     file metadata. A file conflicts when its name matches an enabled file from
-    another mod, or when its target path is already occupied. A reinstall of
-    the same mod file is allowed to replace its own files.
+    another mod, or when its target path is already occupied. Duplicate names
+    inside one archive are installed disabled after the first enabled variant.
+    A reinstall of the same mod file is allowed to replace its own files.
     """
     archive = Path(archive).expanduser()
     if app.install_path is None:
@@ -541,7 +557,9 @@ def install_archive(
 
     installed: list[str] = []
     overwritten: list[str] = []
+    disabled: list[str] = []
     conflicts: list[str] = []
+    disabled_root = disabled_mod_dir(app.appid, mod.mod_id)
     try:
         extracted = extract_archive(archive, staging)
         if not extracted:
@@ -564,15 +582,26 @@ def install_archive(
                 conflicts.append(relative)
                 continue
 
+            name_key = _file_name_key(relative)
             name_conflict = any(
                 other.mod_id != mod.mod_id
                 and other.enabled
-                and _file_name_key(other_relative) == _file_name_key(relative)
+                and _file_name_key(other_relative) == name_key
                 for other_relative, other in manifest.files.items()
             )
             if name_conflict:
                 conflicts.append(relative)
                 continue
+
+            # Files in one archive often contain alternative variants with the
+            # same basename. Enable only the first one; install later variants
+            # disabled so the user can choose without an immediate conflict.
+            enabled = not any(
+                other_relative != relative
+                and other.enabled
+                and _file_name_key(other_relative) == name_key
+                for other_relative, other in manifest.files.items()
+            )
 
             existed = target.exists() or target.is_symlink()
             if existed:
@@ -583,9 +612,8 @@ def install_archive(
                     conflicts.append(relative)
                     continue
 
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-            manifest.files[relative] = InstalledFile(
+            backup = disabled_root / relative
+            record = InstalledFile(
                 relative_path=relative,
                 mod_id=mod.mod_id,
                 mod_name=mod.name,
@@ -593,19 +621,27 @@ def install_archive(
                 file_name=nexus_file.file_name,
                 archive=str(archive),
                 installed_at=_now_iso(),
-                enabled=True,
+                enabled=enabled,
             )
-            disabled_root = disabled_mod_dir(app.appid, mod.mod_id)
-            backup = disabled_root / relative
-            if backup.is_file() or backup.is_symlink():
-                backup.unlink()
-            _remove_empty_parents(disabled_root, backup.parent)
-            if existed:
-                overwritten.append(relative)
+            if enabled:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                if backup.is_file() or backup.is_symlink():
+                    backup.unlink()
+                _remove_empty_parents(disabled_root, backup.parent)
+                if existed:
+                    overwritten.append(relative)
+                else:
+                    installed.append(relative)
             else:
-                installed.append(relative)
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, backup)
+                if target.is_file() or target.is_symlink():
+                    target.unlink()
+                    _remove_empty_parents(install_root, target.parent)
+                disabled.append(relative)
+            manifest.files[relative] = record
 
-        disabled_root = disabled_mod_dir(app.appid, mod.mod_id)
         try:
             disabled_root.rmdir()
         except OSError:
@@ -619,6 +655,7 @@ def install_archive(
         installed=tuple(installed),
         overwritten=tuple(overwritten),
         conflicts=tuple(conflicts),
+        disabled=tuple(disabled),
     )
 
 
@@ -654,6 +691,56 @@ def ensure_archive(
     return destination, False
 
 
+def _remove_download_cache(game_domain: str, mod_id: str) -> tuple[str, ...]:
+    """Delete the manager-owned archives for one Nexus mod."""
+    if not game_domain:
+        return ()
+    directory = downloads_dir(game_domain, mod_id)
+    if not directory.is_dir():
+        return ()
+    names = tuple(
+        sorted(
+            path.name
+            for path in directory.rglob("*")
+            if path.is_file() or path.is_symlink()
+        )
+    )
+    shutil.rmtree(directory, ignore_errors=True)
+    return names
+
+
+def _remove_record_archives(records: Iterable[InstalledFile]) -> tuple[str, ...]:
+    """Delete manager-owned archives referenced by records, if still present."""
+    downloads_root = (manager_data_dir() / "downloads").resolve()
+    names: set[str] = set()
+    parents: set[Path] = set()
+    for record in records:
+        if not record.archive:
+            continue
+        archive = Path(record.archive).expanduser()
+        try:
+            resolved = archive.resolve()
+            resolved.relative_to(downloads_root)
+        except (OSError, ValueError):
+            continue
+        if archive.is_symlink() or archive.is_file():
+            try:
+                archive.unlink()
+            except OSError:
+                continue
+            names.add(archive.name)
+            parents.add(archive.parent)
+    for parent in sorted(parents, key=lambda item: len(item.parts), reverse=True):
+        current = parent
+        while current != downloads_root and downloads_root in current.parents:
+            try:
+                current.rmdir()
+            except OSError:
+                break
+            current = current.parent
+    return tuple(sorted(names))
+
+
 def uninstall_mod(appid: int, mod_id: str) -> UninstallResult:
     """Remove one mod from the game and from the manager's disabled backup.
 
@@ -668,7 +755,8 @@ def uninstall_mod(appid: int, mod_id: str) -> UninstallResult:
         if record.mod_id == mod_id
     ]
     if not records:
-        return UninstallResult((), ())
+        archives = _remove_download_cache(manifest.game_domain, mod_id)
+        return UninstallResult((), (), archives)
 
     if not manifest.install_root:
         raise InstallError("安装记录缺少安装目录，无法卸载。")
@@ -717,12 +805,16 @@ def uninstall_mod(appid: int, mod_id: str) -> UninstallResult:
         manifest.files.pop(relative, None)
         _remove_empty_parents(install_root, target.parent)
 
+    archive_names = _remove_record_archives(record for _relative, record in records)
     manifest.save(manifest_file)
     try:
         disabled_root.rmdir()
     except OSError:
         pass
-    return UninstallResult(tuple(removed), tuple(missing))
+    cached_names = _remove_download_cache(manifest.game_domain, mod_id)
+    archives = tuple(sorted(set(archive_names) | set(cached_names)))
+    return UninstallResult(tuple(removed), tuple(missing), archives)
+
 
 def _file_paths(
     manifest: InstallManifest,

@@ -10,6 +10,12 @@ from typing import Sequence
 
 from . import __version__
 from .interactive import is_interactive_terminal, run_interactive
+from .rules import (
+    InstallRule,
+    InstallRuleError,
+    install_rules_path,
+    load_install_rules,
+)
 from .steam import (
     SteamApp,
     SteamInstallation,
@@ -146,6 +152,33 @@ def _print_libraries(installation: SteamInstallation) -> None:
     )
 
 
+def _print_rules(rules_path: Path, rules: dict[int, InstallRule]) -> None:
+    print(f"Rules file: {rules_path}")
+    print()
+    if not rules:
+        print("No install rules configured.")
+        return
+    rows = [
+        [
+            str(rule.appid),
+            rule.display_name,
+            rule.game_domain,
+            rule.relative_target,
+        ]
+        for rule in sorted(rules.values(), key=lambda item: item.appid)
+    ]
+    print(
+        render_table(
+            ["APP ID", "GAME", "NEXUS DOMAIN", "TARGET"],
+            rows,
+            right_aligned={0},
+            max_widths={1: 34, 2: 32, 3: 46},
+        )
+    )
+    print()
+    print(f"{len(rules)} rule{'s' if len(rules) != 1 else ''} loaded.")
+
+
 def _json_payload(data: object) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
@@ -161,11 +194,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("interactive", "list", "libraries"),
+        choices=("interactive", "list", "libraries", "rules"),
         default=None,
         help=(
             "interactive menu (default in a TTY), list installed games, "
-            "or show discovered Steam libraries"
+            "show discovered Steam libraries, or show install rules"
         ),
     )
     parser.add_argument(
@@ -230,6 +263,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_tools=include_tools,
             include_incomplete=include_incomplete,
         )
+
+    if command == "rules":
+        try:
+            rules_path = install_rules_path()
+            rules = load_install_rules()
+        except InstallRuleError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            _json_payload(
+                {
+                    "path": str(rules_path),
+                    "rules": [
+                        rule.to_dict()
+                        for rule in sorted(
+                            rules.values(),
+                            key=lambda item: item.appid,
+                        )
+                    ],
+                }
+            )
+        else:
+            _print_rules(rules_path, rules)
+        return 0
 
     try:
         installation = discover_steam(args.steam_root, args.library)

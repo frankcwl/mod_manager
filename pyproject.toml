@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-steam-mod-manager"
-version = "0.9.0"
+version = "0.10.2"
 description = "A minimal Linux Steam library inspector and mod-manager prototype"
 readme = "README.md"
 requires-python = ">=3.10"
